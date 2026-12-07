@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       zip_file:
-        description: 'ZIP filename in incoming-zips/ (leave blank for latest)'
+        description: 'ZIP filename (root or incoming-zips/). Leave blank for latest.'
         required: false
         default: ''
 
@@ -13,28 +13,29 @@ permissions:
 
 jobs:
   verify-zip-android:
-    name: Validate ZIP and Compile Android Kotlin
+    name: IRONVERSE Android ZIP Verification
     runs-on: ubuntu-latest
 
     steps:
+
       # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Java 17
+      # 2. Setup Java 17
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. Gradle 8.5
+      # 3. Setup Gradle
       - name: Set up Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
 
-      # 4. Locate Android SDK already installed on runner
+      # 4. Locate Android SDK
       - name: Locate Android SDK
         shell: bash
         run: |
@@ -55,7 +56,7 @@ jobs:
           fi
 
           if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
-            echo "::error::Android SDK not found on GitHub runner."
+            echo "::error::Android SDK not found."
             exit 1
           fi
 
@@ -71,7 +72,7 @@ jobs:
           fi
 
           if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
-            echo "::error::Android sdkmanager not found."
+            echo "::error::sdkmanager not found."
             exit 1
           fi
 
@@ -82,7 +83,7 @@ jobs:
           echo "Android SDK: $SDK_ROOT"
           echo "SDK Manager: $SDKMANAGER"
 
-      # 5. Install required Android packages
+      # 5. Install Android SDK packages
       - name: Install Android SDK Packages
         shell: bash
         run: |
@@ -130,7 +131,7 @@ jobs:
 
           echo "Android SDK verification PASSED."
 
-      # 7. Validate and safely extract ZIP
+      # 7. Find, validate and extract project ZIP
       - name: Validate and Safely Extract ZIP
         shell: bash
         env:
@@ -141,6 +142,7 @@ jobs:
           ZIP_DIR="incoming-zips"
           mkdir -p "$ZIP_DIR"
 
+          # Find ZIP in root or incoming-zips/
           if [[ -n "$RAW_ZIP_INPUT" ]]; then
 
             if [[ ! "$RAW_ZIP_INPUT" =~ ^[a-zA-Z0-9_.-]+\.zip$ ]]; then
@@ -148,24 +150,32 @@ jobs:
               exit 1
             fi
 
-            TARGET_ZIP="$ZIP_DIR/$RAW_ZIP_INPUT"
+            if [[ -f "$ZIP_DIR/$RAW_ZIP_INPUT" ]]; then
+              TARGET_ZIP="$ZIP_DIR/$RAW_ZIP_INPUT"
+            elif [[ -f "$RAW_ZIP_INPUT" ]]; then
+              TARGET_ZIP="$RAW_ZIP_INPUT"
+            else
+              echo "::error::ZIP not found: $RAW_ZIP_INPUT"
+              exit 1
+            fi
 
           else
 
             shopt -s nullglob
-            ZIP_FILES=("$ZIP_DIR"/*.zip)
+            ZIP_FILES=("$ZIP_DIR"/*.zip ./*.zip)
             shopt -u nullglob
 
             if [[ ${#ZIP_FILES[@]} -eq 0 ]]; then
-              echo "::error::No ZIP files found in incoming-zips/."
+              echo "::error::No ZIP files found in root or incoming-zips/."
               exit 1
             fi
 
             TARGET_ZIP=$(ls -t "${ZIP_FILES[@]}" | head -n 1)
+
           fi
 
           if [[ ! -f "$TARGET_ZIP" ]]; then
-            echo "::error::ZIP file not found: $TARGET_ZIP"
+            echo "::error::Selected ZIP does not exist."
             exit 1
           fi
 
@@ -176,6 +186,7 @@ jobs:
           export TARGET_ZIP
           export EXTRACT_DIR
 
+          # Validate ZIP before extraction
           python3 <<'PY'
           import os
           import sys
@@ -212,7 +223,7 @@ jobs:
                   total_size = 0
                   seen = set()
 
-                  # Validate every entry before extraction.
+                  # Validate all entries first
                   for info in entries:
 
                       name = info.filename
@@ -228,9 +239,6 @@ jobs:
                       if path.is_absolute() or ".." in path.parts:
                           fail(f"Path traversal detected: {name}")
 
-                      if name.startswith("/"):
-                          fail(f"Absolute path not allowed: {name}")
-
                       normalized = str(path)
 
                       if normalized in seen:
@@ -244,11 +252,15 @@ jobs:
                       if stat.S_ISLNK(mode):
                           fail(f"Symbolic link not allowed: {name}")
 
-                      if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                      if file_type not in (
+                          0,
+                          stat.S_IFREG,
+                          stat.S_IFDIR
+                      ):
                           fail(f"Special file not allowed: {name}")
 
                       if info.flag_bits & 0x1:
-                          fail(f"Encrypted ZIP entry not allowed: {name}")
+                          fail(f"Encrypted entry not allowed: {name}")
 
                       if info.file_size > MAX_SINGLE_FILE:
                           fail(f"Individual file too large: {name}")
@@ -258,7 +270,7 @@ jobs:
                       if total_size > MAX_TOTAL_SIZE:
                           fail("ZIP uncompressed size exceeds 250 MB.")
 
-                  # Extract only after all entries pass validation.
+                  # Extract validated entries
                   for info in entries:
 
                       relative = PurePosixPath(info.filename)
@@ -268,10 +280,13 @@ jobs:
                       ).resolve()
 
                       if not target.is_relative_to(destination):
-                          fail("Extraction path escaped destination.")
+                          fail("Extraction escaped destination.")
 
                       if info.is_dir():
-                          target.mkdir(parents=True, exist_ok=True)
+                          target.mkdir(
+                              parents=True,
+                              exist_ok=True
+                          )
                           continue
 
                       target.parent.mkdir(
@@ -293,12 +308,12 @@ jobs:
                                   written += len(chunk)
 
                                   if written > info.file_size:
-                                      fail("Unexpected extracted file size.")
+                                      fail("Unexpected extracted size.")
 
                                   output.write(chunk)
 
                               if written != info.file_size:
-                                  fail("Extracted file size mismatch.")
+                                  fail("Extracted size mismatch.")
 
               print("ZIP validation and extraction PASSED.")
 
@@ -329,7 +344,7 @@ jobs:
 
           echo "Detected project root: $PROJ_ROOT"
 
-          # Required project files
+          # Verify required Android files
           REQUIRED_FILES=(
             "settings.gradle"
             "build.gradle"
@@ -386,10 +401,11 @@ jobs:
         if: success()
         shell: bash
         run: |
-          echo "IRONVERSE verification completed."
+          echo "IRONVERSE Android verification completed."
           echo "ZIP validation: PASSED"
-          echo "Android SDK installation: PASSED"
+          echo "ZIP extraction: PASSED"
+          echo "Android SDK: PASSED"
           echo "Gradle wrapper: PASSED"
-          echo "Android Kotlin compilation: PASSED"
+          echo "Kotlin compilation: PASSED"
           echo "APK generation: NOT PERFORMED"
           
