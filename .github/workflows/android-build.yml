@@ -1,68 +1,248 @@
-
-name: IRONVERSE Android Build Verification
+name: Android ZIP-Upload Compile Verification
 
 on:
   workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'ZIP filename in incoming-zips/ (leave blank for latest)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
-concurrency:
-  group: ironverse-android-build
-  cancel-in-progress: true
-
 jobs:
-  android-compile:
-    name: Android Kotlin Compilation
+  verify-zip-android:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Packages
-        run: |
-          sdkmanager "platform-tools"
-          sdkmanager "platforms;android-34"
-          sdkmanager "build-tools;34.0.0"
-
-      - name: Setup Gradle
+      - name: Set up Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.5'
 
-      - name: Detect Android Gradle Project
-        id: project
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
+
+      - name: Validate and Safely Extract ZIP
+        env:
+          RAW_ZIP_INPUT: ${{ inputs.zip_file }}
         shell: bash
         run: |
-          gradle projects --console=plain | tee projects.txt
+          set -euo pipefail
 
-          if grep -Fq "Project ':app'" projects.txt; then
-            echo "task=:app:compileDebugKotlin" >> "$GITHUB_OUTPUT"
-          elif grep -Fq "Project ':android:app'" projects.txt; then
-            echo "task=:android:app:compileDebugKotlin" >> "$GITHUB_OUTPUT"
+          ZIP_DIR="incoming-zips"
+          mkdir -p "$ZIP_DIR"
+
+          SAFE_ZIP=""
+
+          if [[ -n "$RAW_ZIP_INPUT" ]]; then
+            if [[ ! "$RAW_ZIP_INPUT" =~ ^[a-zA-Z0-9_.-]+\.zip$ ]]; then
+              echo "::error::Invalid ZIP filename."
+              exit 1
+            fi
+            SAFE_ZIP="$RAW_ZIP_INPUT"
+            TARGET_ZIP="$ZIP_DIR/$SAFE_ZIP"
           else
-            echo "Android app Gradle project was not found."
+            shopt -s nullglob
+            ZIP_FILES=("$ZIP_DIR"/*.zip)
+            shopt -u nullglob
+
+            if [[ ${#ZIP_FILES[@]} -eq 0 ]]; then
+              echo "::error::No ZIP files found in incoming-zips/."
+              exit 1
+            fi
+
+            TARGET_ZIP=$(ls -t "${ZIP_FILES[@]}" | head -n 1)
+          fi
+
+          if [[ ! -f "$TARGET_ZIP" ]]; then
+            echo "::error::ZIP file not found: $TARGET_ZIP"
             exit 1
           fi
 
-      - name: Compile Android Kotlin
-        run: |
-          gradle "${{ steps.project.outputs.task }}" \
-            --no-daemon \
-            --stacktrace
+          echo "Selected ZIP: $TARGET_ZIP"
 
-      - name: Compilation Result
-        if: success()
-        run: echo "IRONVERSE Android Kotlin compilation successful."
-        
+          EXTRACT_DIR="$(mktemp -d /tmp/ironverse-XXXXXX)"
+          export TARGET_ZIP EXTRACT_DIR
+
+          python3 <<'PY'
+          import os
+          import stat
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive = Path(os.environ["TARGET_ZIP"])
+          destination = Path(os.environ["EXTRACT_DIR"]).resolve()
+
+          MAX_ZIP_SIZE = 50 * 1024 * 1024
+          MAX_FILES = 5000
+          MAX_TOTAL_SIZE = 250 * 1024 * 1024
+          MAX_SINGLE_FILE = 100 * 1024 * 1024
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          if archive.stat().st_size > MAX_ZIP_SIZE:
+              fail("ZIP exceeds 50 MB limit.")
+
+          try:
+              with zipfile.ZipFile(archive, "r") as zf:
+                  entries = zf.infolist()
+
+                  if len(entries) > MAX_FILES:
+                      fail("ZIP contains too many entries.")
+
+                  if zf.testzip() is not None:
+                      fail("ZIP integrity check failed.")
+
+                  total_size = 0
+                  seen = set()
+
+                  for info in entries:
+                      name = info.filename
+
+                      if not name or "\x00" in name:
+                          fail("Empty or invalid ZIP entry name.")
+
+                      if "\\" in name or ":" in name:
+                          fail(f"Unsafe path syntax: {name}")
+
+                      path = PurePosixPath(name)
+
+                      if path.is_absolute() or ".." in path.parts:
+                          fail(f"Path traversal detected: {name}")
+
+                      if any(part in ("", ".") for part in path.parts):
+                          fail(f"Invalid path component: {name}")
+
+                      normalized = str(path)
+                      if normalized in seen:
+                          fail(f"Duplicate ZIP entry: {name}")
+                      seen.add(normalized)
+
+                      mode = info.external_attr >> 16
+                      file_type = stat.S_IFMT(mode)
+
+                      if stat.S_ISLNK(mode):
+                          fail(f"Symbolic link not allowed: {name}")
+
+                      if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                          fail(f"Special file not allowed: {name}")
+
+                      if info.flag_bits & 0x1:
+                          fail(f"Encrypted ZIP entry not allowed: {name}")
+
+                      if info.file_size > MAX_SINGLE_FILE:
+                          fail(f"Individual file too large: {name}")
+
+                      total_size += info.file_size
+
+                      if total_size > MAX_TOTAL_SIZE:
+                          fail("ZIP uncompressed content exceeds 250 MB.")
+
+                  # Extract each entry only after all entries pass validation.
+                  for info in entries:
+                      relative = PurePosixPath(info.filename)
+                      target = (destination / Path(*relative.parts)).resolve()
+
+                      if not target.is_relative_to(destination):
+                          fail(f"Extraction escaped destination: {info.filename}")
+
+                      if info.is_dir():
+                          target.mkdir(parents=True, exist_ok=True)
+                          continue
+
+                      target.parent.mkdir(parents=True, exist_ok=True)
+
+                      with zf.open(info, "r") as source:
+                          with target.open("xb") as output:
+                              while True:
+                                  chunk = source.read(1024 * 1024)
+                                  if not chunk:
+                                      break
+                                  output.write(chunk)
+
+              print("ZIP validation and safe extraction completed.")
+
+          except zipfile.BadZipFile:
+              fail("Invalid ZIP archive.")
+          except Exception as exc:
+              fail(f"ZIP processing failed: {exc}")
+          PY
+
+          echo "Extraction directory: $EXTRACT_DIR"
+
+          PROJ_ROOT="$EXTRACT_DIR"
+
+          if [[ ! -f "$PROJ_ROOT/settings.gradle" ]]; then
+            SETTINGS_FILE=$(find "$EXTRACT_DIR" -maxdepth 3 \
+              -name settings.gradle -type f | head -n 1)
+
+            if [[ -z "$SETTINGS_FILE" ]]; then
+              echo "::error::settings.gradle not found."
+              exit 1
+            fi
+
+            PROJ_ROOT=$(dirname "$SETTINGS_FILE")
+          fi
+
+          echo "Detected project root: $PROJ_ROOT"
+
+          REQUIRED_FILES=(
+            "settings.gradle"
+            "build.gradle"
+            "gradle.properties"
+            "android/app/build.gradle"
+            "android/app/src/main/java/com/ironverse/app/IronverseTtsBridge.kt"
+            "android/app/src/main/java/com/ironverse/app/MainActivity.kt"
+          )
+
+          for FILE in "${REQUIRED_FILES[@]}"; do
+            if [[ ! -f "$PROJ_ROOT/$FILE" ]]; then
+              echo "::error::Required file missing: $FILE"
+              exit 1
+            fi
+            echo "Verified: $FILE"
+          done
+
+          echo "PROJ_ROOT=$PROJ_ROOT" >> "$GITHUB_ENV"
+
+      - name: Initialize Wrapper and Compile Kotlin
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJ_ROOT"
+
+          echo "Checking Gradle configuration..."
+          gradle --version
+
+          if [[ ! -f gradlew ]]; then
+            echo "Generating Gradle Wrapper 8.5..."
+            gradle wrapper --gradle-version 8.5
+          fi
+
+          chmod +x ./gradlew
+
+          echo "Running Android Kotlin compilation..."
+          ./gradlew :app:compileDebugKotlin
+
+          echo "Android Kotlin compilation completed successfully."
+          
