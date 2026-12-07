@@ -1,4 +1,4 @@
-name: Android ZIP-Upload Compile Verification
+name: Android ZIP-Upload APK Build
 
 on:
   workflow_dispatch:
@@ -12,30 +12,25 @@ permissions:
   contents: read
 
 jobs:
-  verify-zip-android:
-    name: IRONVERSE Android ZIP Verification
+  build-android:
+    name: IRONVERSE Debug APK Build
     runs-on: ubuntu-latest
 
     steps:
-
-      # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Setup Java 17
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. Setup Gradle
       - name: Set up Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
 
-      # 4. Locate Android SDK
       - name: Locate Android SDK
         shell: bash
         run: |
@@ -80,44 +75,25 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
 
-          echo "Android SDK: $SDK_ROOT"
-          echo "SDK Manager: $SDKMANAGER"
-
-      # 5. Install Android SDK packages
       - name: Install Android SDK Packages
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Accepting Android SDK licenses..."
-
           set +o pipefail
           yes | "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
-            --licenses
+            --sdk_root="$ANDROID_HOME" --licenses
           set -o pipefail
 
-          echo "Installing platform-tools..."
-
-          "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             --install "platform-tools"
 
-          echo "Installing Android 34 platform..."
-
-          "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             --install "platforms;android-34"
 
-          echo "Installing build tools..."
-
-          "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             --install "build-tools;34.0.0"
 
-          echo "Android SDK installation completed."
-
-      # 6. Verify Android SDK
       - name: Verify Android SDK
         shell: bash
         run: |
@@ -127,12 +103,9 @@ jobs:
           test -d "$ANDROID_HOME/platforms/android-34"
           test -d "$ANDROID_HOME/build-tools/34.0.0"
 
-          "$SDKMANAGER" --list_installed
-
           echo "Android SDK verification PASSED."
 
-      # 7. Find, validate and extract project ZIP
-      - name: Validate and Safely Extract ZIP
+      - name: Validate and Safely Extract Project ZIP
         shell: bash
         env:
           RAW_ZIP_INPUT: ${{ inputs.zip_file }}
@@ -142,9 +115,7 @@ jobs:
           ZIP_DIR="incoming-zips"
           mkdir -p "$ZIP_DIR"
 
-          # Find ZIP in root or incoming-zips/
           if [[ -n "$RAW_ZIP_INPUT" ]]; then
-
             if [[ ! "$RAW_ZIP_INPUT" =~ ^[a-zA-Z0-9_.-]+\.zip$ ]]; then
               echo "::error::Invalid ZIP filename."
               exit 1
@@ -155,81 +126,58 @@ jobs:
             elif [[ -f "$RAW_ZIP_INPUT" ]]; then
               TARGET_ZIP="$RAW_ZIP_INPUT"
             else
-              echo "::error::ZIP not found: $RAW_ZIP_INPUT"
+              echo "::error::ZIP not found."
               exit 1
             fi
-
           else
-
             shopt -s nullglob
             ZIP_FILES=("$ZIP_DIR"/*.zip ./*.zip)
             shopt -u nullglob
 
             if [[ ${#ZIP_FILES[@]} -eq 0 ]]; then
-              echo "::error::No ZIP files found in root or incoming-zips/."
+              echo "::error::No ZIP files found."
               exit 1
             fi
 
             TARGET_ZIP=$(ls -t "${ZIP_FILES[@]}" | head -n 1)
-
           fi
-
-          if [[ ! -f "$TARGET_ZIP" ]]; then
-            echo "::error::Selected ZIP does not exist."
-            exit 1
-          fi
-
-          echo "Selected ZIP: $TARGET_ZIP"
 
           EXTRACT_DIR="$(mktemp -d /tmp/ironverse-XXXXXX)"
 
-          export TARGET_ZIP
-          export EXTRACT_DIR
+          export TARGET_ZIP EXTRACT_DIR
 
-          # Validate ZIP before extraction
           python3 <<'PY'
-          import os
-          import sys
-          import stat
-          import zipfile
+          import os, sys, stat, zipfile
           from pathlib import Path, PurePosixPath
 
           archive = Path(os.environ["TARGET_ZIP"])
           destination = Path(os.environ["EXTRACT_DIR"]).resolve()
 
-          MAX_ZIP_SIZE = 50 * 1024 * 1024
-          MAX_FILES = 5000
-          MAX_TOTAL_SIZE = 250 * 1024 * 1024
-          MAX_SINGLE_FILE = 100 * 1024 * 1024
-
           def fail(message):
               print(f"::error::{message}")
               sys.exit(1)
 
-          if archive.stat().st_size > MAX_ZIP_SIZE:
-              fail("ZIP exceeds 50 MB limit.")
+          if archive.stat().st_size > 50 * 1024 * 1024:
+              fail("ZIP exceeds 50 MB.")
 
           try:
-              with zipfile.ZipFile(archive, "r") as zf:
-
+              with zipfile.ZipFile(archive) as zf:
                   entries = zf.infolist()
 
-                  if len(entries) > MAX_FILES:
-                      fail("ZIP contains too many entries.")
+                  if len(entries) > 5000:
+                      fail("Too many ZIP entries.")
 
                   if zf.testzip() is not None:
                       fail("ZIP integrity check failed.")
 
-                  total_size = 0
+                  total = 0
                   seen = set()
 
-                  # Validate all entries first
                   for info in entries:
-
                       name = info.filename
 
                       if not name or "\x00" in name:
-                          fail("Invalid ZIP entry name.")
+                          fail("Invalid ZIP entry.")
 
                       if "\\" in name or ":" in name:
                           fail(f"Unsafe ZIP path: {name}")
@@ -237,102 +185,72 @@ jobs:
                       path = PurePosixPath(name)
 
                       if path.is_absolute() or ".." in path.parts:
-                          fail(f"Path traversal detected: {name}")
+                          fail(f"Path traversal: {name}")
 
                       normalized = str(path)
-
                       if normalized in seen:
                           fail(f"Duplicate ZIP entry: {name}")
-
                       seen.add(normalized)
 
                       mode = info.external_attr >> 16
-                      file_type = stat.S_IFMT(mode)
+                      kind = stat.S_IFMT(mode)
 
                       if stat.S_ISLNK(mode):
-                          fail(f"Symbolic link not allowed: {name}")
+                          fail(f"Symlink not allowed: {name}")
 
-                      if file_type not in (
-                          0,
-                          stat.S_IFREG,
-                          stat.S_IFDIR
-                      ):
+                      if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
                           fail(f"Special file not allowed: {name}")
 
-                      if info.flag_bits & 0x1:
-                          fail(f"Encrypted entry not allowed: {name}")
+                      if info.flag_bits & 1:
+                          fail("Encrypted ZIP entry not allowed.")
 
-                      if info.file_size > MAX_SINGLE_FILE:
-                          fail(f"Individual file too large: {name}")
+                      if info.file_size > 100 * 1024 * 1024:
+                          fail("Individual file too large.")
 
-                      total_size += info.file_size
+                      total += info.file_size
+                      if total > 250 * 1024 * 1024:
+                          fail("ZIP expanded size exceeds 250 MB.")
 
-                      if total_size > MAX_TOTAL_SIZE:
-                          fail("ZIP uncompressed size exceeds 250 MB.")
-
-                  # Extract validated entries
                   for info in entries:
-
                       relative = PurePosixPath(info.filename)
-
-                      target = (
-                          destination / Path(*relative.parts)
-                      ).resolve()
+                      target = (destination / Path(*relative.parts)).resolve()
 
                       if not target.is_relative_to(destination):
                           fail("Extraction escaped destination.")
 
                       if info.is_dir():
-                          target.mkdir(
-                              parents=True,
-                              exist_ok=True
-                          )
+                          target.mkdir(parents=True, exist_ok=True)
                           continue
 
-                      target.parent.mkdir(
-                          parents=True,
-                          exist_ok=True
-                      )
+                      target.parent.mkdir(parents=True, exist_ok=True)
 
-                      with zf.open(info, "r") as source:
-                          with target.open("xb") as output:
+                      with zf.open(info) as source, target.open("xb") as output:
+                          written = 0
+                          while True:
+                              chunk = source.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              written += len(chunk)
+                              if written > info.file_size:
+                                  fail("Unexpected extracted size.")
+                              output.write(chunk)
 
-                              written = 0
-
-                              while True:
-                                  chunk = source.read(1024 * 1024)
-
-                                  if not chunk:
-                                      break
-
-                                  written += len(chunk)
-
-                                  if written > info.file_size:
-                                      fail("Unexpected extracted size.")
-
-                                  output.write(chunk)
-
-                              if written != info.file_size:
-                                  fail("Extracted size mismatch.")
+                          if written != info.file_size:
+                              fail("Extracted size mismatch.")
 
               print("ZIP validation and extraction PASSED.")
 
           except zipfile.BadZipFile:
               fail("Invalid ZIP archive.")
-
           except Exception as exc:
               fail(f"ZIP processing failed: {exc}")
           PY
 
-          # Detect project root
           PROJ_ROOT="$EXTRACT_DIR"
 
           if [[ ! -f "$PROJ_ROOT/settings.gradle" ]]; then
-
             SETTINGS_FILE=$(find "$EXTRACT_DIR" \
-              -maxdepth 3 \
-              -name "settings.gradle" \
-              -type f | head -n 1)
+              -maxdepth 3 -name settings.gradle -type f | head -n 1)
 
             if [[ -z "$SETTINGS_FILE" ]]; then
               echo "::error::settings.gradle not found."
@@ -342,9 +260,6 @@ jobs:
             PROJ_ROOT=$(dirname "$SETTINGS_FILE")
           fi
 
-          echo "Detected project root: $PROJ_ROOT"
-
-          # Verify required Android files
           REQUIRED_FILES=(
             "settings.gradle"
             "build.gradle"
@@ -355,32 +270,24 @@ jobs:
           )
 
           for FILE in "${REQUIRED_FILES[@]}"; do
-
             if [[ ! -f "$PROJ_ROOT/$FILE" ]]; then
-              echo "::error::Required file missing: $FILE"
+              echo "::error::Missing $FILE"
               exit 1
             fi
-
-            echo "Verified: $FILE"
           done
 
           echo "PROJ_ROOT=$PROJ_ROOT" >> "$GITHUB_ENV"
+          echo "Detected project root: $PROJ_ROOT"
 
-      # 8. Generate Gradle Wrapper and compile Kotlin
-      - name: Initialize Gradle Wrapper and Compile Kotlin
+      - name: Initialize Gradle Wrapper
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$PROJ_ROOT"
 
-          echo "Checking Gradle installation..."
           gradle --version
 
           if [[ ! -f "./gradlew" ]]; then
-
-            echo "Generating Gradle Wrapper 8.5..."
-
             gradle wrapper \
               --gradle-version 8.5 \
               --distribution-type bin
@@ -388,24 +295,57 @@ jobs:
 
           chmod +x ./gradlew
 
-          echo "Starting Android Kotlin compilation..."
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJ_ROOT"
 
-          ./gradlew :app:compileDebugKotlin \
+          ./gradlew :app:assembleDebug \
             --no-daemon \
             --stacktrace
 
-          echo "Android Kotlin compilation PASSED."
+          APK_DIR="$PROJ_ROOT/android/app/build/outputs/apk/debug"
 
-      # 9. Final verification
-      - name: Verification Summary
+          if [[ ! -d "$APK_DIR" ]]; then
+            echo "::error::APK output directory missing."
+            exit 1
+          fi
+
+          APK_FILE=$(find "$APK_DIR" -maxdepth 1 \
+            -type f -name "*.apk" | head -n 1)
+
+          if [[ -z "$APK_FILE" || ! -s "$APK_FILE" ]]; then
+            echo "::error::Debug APK not generated."
+            exit 1
+          fi
+
+          echo "APK_PATH=$APK_FILE" >> "$GITHUB_ENV"
+          echo "APK_NAME=$(basename "$APK_FILE")" >> "$GITHUB_ENV"
+          echo "APK_SIZE=$(du -h "$APK_FILE" | cut -f1)" >> "$GITHUB_ENV"
+
+      - name: Upload IRONVERSE Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: IRONVERSE-Debug-APK
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build Summary
         if: success()
         shell: bash
         run: |
-          echo "IRONVERSE Android verification completed."
-          echo "ZIP validation: PASSED"
-          echo "ZIP extraction: PASSED"
-          echo "Android SDK: PASSED"
-          echo "Gradle wrapper: PASSED"
-          echo "Kotlin compilation: PASSED"
-          echo "APK generation: NOT PERFORMED"
+          {
+            echo "## IRONVERSE Debug APK Build"
+            echo ""
+            echo "- ZIP validation: PASSED"
+            echo "- Android SDK: PASSED"
+            echo "- Kotlin compilation: PASSED"
+            echo "- Debug APK generation: PASSED"
+            echo "- Artifact upload: PASSED"
+            echo ""
+            echo "APK: $APK_NAME"
+            echo "Size: $APK_SIZE"
+          } >> "$GITHUB_STEP_SUMMARY"
           
