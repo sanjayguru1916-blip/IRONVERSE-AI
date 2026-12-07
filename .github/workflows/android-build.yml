@@ -13,51 +13,105 @@ permissions:
 
 jobs:
   verify-zip-android:
+    name: Validate ZIP and Compile Android Kotlin
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # 2. Java 17
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
+      # 3. Gradle 8.5
       - name: Set up Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
 
+      # 4. Android SDK command-line tools
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            platform-tools
-            platforms;android-34
-            build-tools;34.0.0
 
+      # 5. Install SDK packages separately
+      - name: Install Android SDK Packages
+        shell: bash
+        run: |
+          set -e
+
+          echo "Checking Android SDK environment..."
+
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "::error::ANDROID_HOME is not configured."
+            exit 1
+          fi
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -f "$SDKMANAGER" ]; then
+            SDKMANAGER=$(command -v sdkmanager || true)
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found."
+            exit 1
+          fi
+
+          echo "Accepting Android SDK licenses..."
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
+
+          echo "Installing platform-tools..."
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install "platform-tools"
+
+          echo "Installing Android 34 platform..."
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install "platforms;android-34"
+
+          echo "Installing Android build tools..."
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install "build-tools;34.0.0"
+
+          echo "Android SDK installation completed."
+
+      # 6. Verify SDK installation
+      - name: Verify Android SDK
+        shell: bash
+        run: |
+          set -e
+
+          sdkmanager --list_installed
+
+          test -d "$ANDROID_HOME/platform-tools"
+          test -d "$ANDROID_HOME/platforms/android-34"
+          test -d "$ANDROID_HOME/build-tools/34.0.0"
+
+          echo "Android SDK verification passed."
+
+      # 7. Validate and securely extract ZIP
       - name: Validate and Safely Extract ZIP
+        shell: bash
         env:
           RAW_ZIP_INPUT: ${{ inputs.zip_file }}
-        shell: bash
         run: |
           set -euo pipefail
 
           ZIP_DIR="incoming-zips"
           mkdir -p "$ZIP_DIR"
 
-          SAFE_ZIP=""
-
           if [[ -n "$RAW_ZIP_INPUT" ]]; then
+
             if [[ ! "$RAW_ZIP_INPUT" =~ ^[a-zA-Z0-9_.-]+\.zip$ ]]; then
               echo "::error::Invalid ZIP filename."
               exit 1
             fi
-            SAFE_ZIP="$RAW_ZIP_INPUT"
-            TARGET_ZIP="$ZIP_DIR/$SAFE_ZIP"
+
+            TARGET_ZIP="$ZIP_DIR/$RAW_ZIP_INPUT"
+
           else
+
             shopt -s nullglob
             ZIP_FILES=("$ZIP_DIR"/*.zip)
             shopt -u nullglob
@@ -78,12 +132,14 @@ jobs:
           echo "Selected ZIP: $TARGET_ZIP"
 
           EXTRACT_DIR="$(mktemp -d /tmp/ironverse-XXXXXX)"
-          export TARGET_ZIP EXTRACT_DIR
+
+          export TARGET_ZIP
+          export EXTRACT_DIR
 
           python3 <<'PY'
           import os
-          import stat
           import sys
+          import stat
           import zipfile
           from pathlib import Path, PurePosixPath
 
@@ -104,6 +160,7 @@ jobs:
 
           try:
               with zipfile.ZipFile(archive, "r") as zf:
+
                   entries = zf.infolist()
 
                   if len(entries) > MAX_FILES:
@@ -115,11 +172,13 @@ jobs:
                   total_size = 0
                   seen = set()
 
+                  # Validate every entry before extraction.
                   for info in entries:
+
                       name = info.filename
 
                       if not name or "\x00" in name:
-                          fail("Empty or invalid ZIP entry name.")
+                          fail("Invalid ZIP entry name.")
 
                       if "\\" in name or ":" in name:
                           fail(f"Unsafe path syntax: {name}")
@@ -133,8 +192,10 @@ jobs:
                           fail(f"Invalid path component: {name}")
 
                       normalized = str(path)
+
                       if normalized in seen:
                           fail(f"Duplicate ZIP entry: {name}")
+
                       seen.add(normalized)
 
                       mode = info.external_attr >> 16
@@ -147,7 +208,7 @@ jobs:
                           fail(f"Special file not allowed: {name}")
 
                       if info.flag_bits & 0x1:
-                          fail(f"Encrypted ZIP entry not allowed: {name}")
+                          fail(f"Encrypted entry not allowed: {name}")
 
                       if info.file_size > MAX_SINGLE_FILE:
                           fail(f"Individual file too large: {name}")
@@ -155,45 +216,68 @@ jobs:
                       total_size += info.file_size
 
                       if total_size > MAX_TOTAL_SIZE:
-                          fail("ZIP uncompressed content exceeds 250 MB.")
+                          fail("Uncompressed ZIP exceeds 250 MB.")
 
-                  # Extract each entry only after all entries pass validation.
+                  # Extract only after validation.
                   for info in entries:
+
                       relative = PurePosixPath(info.filename)
-                      target = (destination / Path(*relative.parts)).resolve()
+
+                      target = (
+                          destination / Path(*relative.parts)
+                      ).resolve()
 
                       if not target.is_relative_to(destination):
-                          fail(f"Extraction escaped destination: {info.filename}")
+                          fail("Extraction path escaped destination.")
 
                       if info.is_dir():
                           target.mkdir(parents=True, exist_ok=True)
                           continue
 
-                      target.parent.mkdir(parents=True, exist_ok=True)
+                      target.parent.mkdir(
+                          parents=True,
+                          exist_ok=True
+                      )
 
                       with zf.open(info, "r") as source:
                           with target.open("xb") as output:
+
+                              written = 0
+
                               while True:
                                   chunk = source.read(1024 * 1024)
+
                                   if not chunk:
                                       break
+
+                                  written += len(chunk)
+
+                                  if written > info.file_size:
+                                      fail("Unexpected extracted file size.")
+
                                   output.write(chunk)
 
-              print("ZIP validation and safe extraction completed.")
+                              if written != info.file_size:
+                                  fail("Extracted file size mismatch.")
+
+              print("ZIP validation and extraction passed.")
 
           except zipfile.BadZipFile:
               fail("Invalid ZIP archive.")
+
           except Exception as exc:
               fail(f"ZIP processing failed: {exc}")
           PY
 
-          echo "Extraction directory: $EXTRACT_DIR"
-
+          # Detect project root
           PROJ_ROOT="$EXTRACT_DIR"
 
           if [[ ! -f "$PROJ_ROOT/settings.gradle" ]]; then
-            SETTINGS_FILE=$(find "$EXTRACT_DIR" -maxdepth 3 \
-              -name settings.gradle -type f | head -n 1)
+
+            SETTINGS_FILE=$(find "$EXTRACT_DIR" \
+              -maxdepth 3 \
+              -name "settings.gradle" \
+              -type f | head -n 1)
 
             if [[ -z "$SETTINGS_FILE" ]]; then
               echo "::error::settings.gradle not found."
@@ -205,6 +289,7 @@ jobs:
 
           echo "Detected project root: $PROJ_ROOT"
 
+          # Required files
           REQUIRED_FILES=(
             "settings.gradle"
             "build.gradle"
@@ -215,34 +300,53 @@ jobs:
           )
 
           for FILE in "${REQUIRED_FILES[@]}"; do
+
             if [[ ! -f "$PROJ_ROOT/$FILE" ]]; then
-              echo "::error::Required file missing: $FILE"
+              echo "::error::Missing required file: $FILE"
               exit 1
             fi
+
             echo "Verified: $FILE"
           done
 
           echo "PROJ_ROOT=$PROJ_ROOT" >> "$GITHUB_ENV"
 
-      - name: Initialize Wrapper and Compile Kotlin
+      # 8. Generate wrapper and compile Kotlin
+      - name: Initialize Gradle Wrapper and Compile Kotlin
         shell: bash
         run: |
           set -euo pipefail
 
           cd "$PROJ_ROOT"
 
-          echo "Checking Gradle configuration..."
+          echo "Checking Gradle version..."
           gradle --version
 
-          if [[ ! -f gradlew ]]; then
+          if [[ ! -f "./gradlew" ]]; then
             echo "Generating Gradle Wrapper 8.5..."
-            gradle wrapper --gradle-version 8.5
+
+            gradle wrapper \
+              --gradle-version 8.5 \
+              --distribution-type bin
           fi
 
           chmod +x ./gradlew
 
-          echo "Running Android Kotlin compilation..."
-          ./gradlew :app:compileDebugKotlin
+          echo "Starting Android Kotlin compilation..."
 
-          echo "Android Kotlin compilation completed successfully."
+          ./gradlew :app:compileDebugKotlin \
+            --no-daemon \
+            --stacktrace
+
+          echo "Android Kotlin compilation PASSED."
+
+      # 9. Final status
+      - name: Verification Summary
+        if: success()
+        run: |
+          echo "IRONVERSE Android ZIP verification completed."
+          echo "ZIP validation: PASSED"
+          echo "Android SDK installation: PASSED"
+          echo "Gradle Kotlin compilation: PASSED"
+          echo "APK generation: NOT PERFORMED"
           
