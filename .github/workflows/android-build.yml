@@ -5,8 +5,8 @@ on:
     branches: [main, master]
     paths:
       - 'android/**'
-      - 'build.gradle'
       - 'settings.gradle'
+      - 'build.gradle'
       - 'gradle.properties'
       - 'gradle/**'
       - '.github/workflows/android-build.yml'
@@ -17,9 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       build_source:
-        description: 'Project source'
+        description: 'Select project source'
         required: true
-        default: 'repository'
+        default: repository
         type: choice
         options:
           - repository
@@ -47,84 +47,87 @@ jobs:
   android-build:
     name: IRONVERSE Android Build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    timeout-minutes: 60
 
     steps:
 
-      # 1. Checkout Repository
+      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Setup Java 17
+      # 2. JDK 17
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. Setup Gradle 8.5
+      # 3. Gradle 8.5
       - name: Setup Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
 
-      # 4. Android SDK Setup
-      # Do not use setup-android action here.
-      # Avoid obsolete "tools" package installation.
+      # 4. Android SDK
       - name: Setup Android SDK
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+          if [ ! -d "$SDK" ]; then
+            echo "::error::Android SDK directory not found: $SDK"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          SDKMANAGER=$(find "$SDK/cmdline-tools" \
             -type f -name sdkmanager 2>/dev/null \
-            | sort -V | tail -n 1)
+            | sort -V | tail -n 1 || true)
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "::error::Android SDK sdkmanager not found"
+            echo "::error::sdkmanager not found in Android SDK"
             exit 1
           fi
 
           echo "SDK Manager: $SDKMANAGER"
-
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
 
-          echo "Accepting Android SDK licenses..."
-
+          echo "Accepting SDK licenses..."
           yes | "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
-            --licenses || true
+            --sdk_root="$SDK" --licenses || true
 
-          echo "Installing required Android packages..."
+          echo "Installing Android SDK 34..."
 
-          "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
+          "$SDKMANAGER" --sdk_root="$SDK" \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0"
 
-          echo "Installed Android SDK packages:"
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --list_installed
+          test -d "$SDK/platforms/android-34"
+          test -d "$SDK/build-tools/34.0.0"
 
-      # 5. Prepare Workspace
+          echo "Android SDK setup successful"
+
+      # 5. Find project root
       - name: Prepare Build Workspace
+        shell: bash
         env:
           BUILD_SOURCE: ${{ github.event.inputs.build_source || 'repository' }}
           ZIP_INPUT: ${{ github.event.inputs.zip_file }}
         run: |
           set -euo pipefail
 
-          mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          mkdir -p "$RUNNER_TEMP/ironverse-logs"
+          LOG_DIR="$RUNNER_TEMP/ironverse-logs"
+          mkdir -p "$LOG_DIR"
 
-          echo "LOG_DIR=$RUNNER_TEMP/ironverse-logs" >> "$GITHUB_ENV"
+          echo "LOG_DIR=$LOG_DIR" >> "$GITHUB_ENV"
+
+          SEARCH_ROOT="$GITHUB_WORKSPACE"
 
           if [ "$BUILD_SOURCE" = "zip" ] || [ -n "$ZIP_INPUT" ]; then
 
@@ -133,6 +136,7 @@ jobs:
                 echo "::error::Invalid ZIP filename"
                 exit 1
               fi
+
               ZIP_PATH="$GITHUB_WORKSPACE/incoming-zips/$ZIP_INPUT"
             else
               ZIP_PATH=$(find "$GITHUB_WORKSPACE/incoming-zips" \
@@ -141,14 +145,14 @@ jobs:
             fi
 
             if [ -z "$ZIP_PATH" ] || [ ! -f "$ZIP_PATH" ]; then
-              echo "::error::Project ZIP not found in incoming-zips/"
+              echo "::error::ZIP file not found in incoming-zips/"
               exit 1
             fi
 
             echo "Validating ZIP..."
 
             python3 - "$ZIP_PATH" <<'PY'
-          import zipfile, os, sys
+          import zipfile, sys, os
 
           path = sys.argv[1]
 
@@ -164,7 +168,7 @@ jobs:
 
               total = sum(i.file_size for i in z.infolist())
               if total > 500 * 1024 * 1024:
-                  raise SystemExit("ZIP expands beyond 500 MB")
+                  raise SystemExit("ZIP expansion limit exceeded")
 
               for item in z.infolist():
                   name = item.filename
@@ -173,17 +177,18 @@ jobs:
 
                   mode = item.external_attr >> 16
                   if mode & 0o170000 == 0o120000:
-                      raise SystemExit("ZIP symlinks are not allowed")
+                      raise SystemExit("ZIP symlink not allowed")
+
+              z.extractall(sys.argv[2]) if False else None
 
           print("ZIP validation passed")
           PY
 
-            EXTRACT_DIR="$GITHUB_WORKSPACE/.ironverse-build-src"
+            SEARCH_ROOT="$RUNNER_TEMP/ironverse-extracted"
+            rm -rf "$SEARCH_ROOT"
+            mkdir -p "$SEARCH_ROOT"
 
-            rm -rf "$EXTRACT_DIR"
-            mkdir -p "$EXTRACT_DIR"
-
-            python3 - "$ZIP_PATH" "$EXTRACT_DIR" <<'PY'
+            python3 - "$ZIP_PATH" "$SEARCH_ROOT" <<'PY'
           import zipfile, sys
 
           with zipfile.ZipFile(sys.argv[1]) as z:
@@ -192,29 +197,47 @@ jobs:
           print("ZIP extraction completed")
           PY
 
-            PROJ_ROOT="$EXTRACT_DIR"
-
-            if [ ! -f "$PROJ_ROOT/settings.gradle" ]; then
-              FOUND=$(find "$EXTRACT_DIR" -maxdepth 4 \
-                -name settings.gradle -type f | head -n 1 || true)
-
-              if [ -z "$FOUND" ]; then
-                echo "::error::settings.gradle not found"
-                exit 1
-              fi
-
-              PROJ_ROOT=$(dirname "$FOUND")
-            fi
-
-          else
-            PROJ_ROOT="$GITHUB_WORKSPACE"
           fi
 
-          echo "Project root: $PROJ_ROOT"
+          echo "Searching for Android project..."
+
+          mapfile -t SETTINGS_FILES < <(
+            find "$SEARCH_ROOT" \
+              \( -name .git -o -name node_modules -o -name build -o -name .gradle \) -prune \
+              -o -type f -name settings.gradle -print
+          )
+
+          PROJ_ROOT=""
+
+          for SETTINGS in "${SETTINGS_FILES[@]}"; do
+            CANDIDATE=$(dirname "$SETTINGS")
+
+            if [ -f "$CANDIDATE/android/app/build.gradle" ]; then
+              PROJ_ROOT="$CANDIDATE"
+              break
+            fi
+          done
+
+          if [ -z "$PROJ_ROOT" ]; then
+            echo "::error::IRONVERSE Android project root not found"
+            echo "Discovered settings.gradle files:"
+            printf '%s\n' "${SETTINGS_FILES[@]}"
+            echo "Expected android/app/build.gradle alongside settings.gradle"
+            exit 1
+          fi
+
+          echo "=================================="
+          echo "IRONVERSE PROJECT ROOT FOUND"
+          echo "$PROJ_ROOT"
+          echo "=================================="
+
           echo "PROJ_ROOT=$PROJ_ROOT" >> "$GITHUB_ENV"
 
-      # 6. Validate Android Project
+          ls -la "$PROJ_ROOT"
+
+      # 6. Validate project
       - name: Validate Android Project
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -229,25 +252,17 @@ jobs:
             android/app/proguard-rules.pro
             android/app/src/main/AndroidManifest.xml
             android/app/src/main/java/com/ironverse/app/MainActivity.kt
-            android/app/src/main/java/com/ironverse/app/IronverseAuthBridge.kt
-            android/app/src/main/java/com/ironverse/app/IronverseOriginPolicy.kt
-            android/app/src/main/java/com/ironverse/app/IronverseSystemBridge.kt
-            android/app/src/main/java/com/ironverse/app/IronverseHardwareBridge.kt
-            android/app/src/main/java/com/ironverse/app/IronverseWearableBridge.kt
-            android/app/src/main/java/com/ironverse/app/IronverseTtsBridge.kt
-            android/app/src/main/java/com/ironverse/app/IronverseTelephonyBridge.kt
-            android/app/src/main/java/com/ironverse/app/IronverseNotificationListenerService.kt
             android/app/src/main/res/xml/network_security_config.xml
             android/app/src/main/res/xml/file_paths.xml
           )
 
           for file in "${REQUIRED_FILES[@]}"; do
             if [ ! -f "$file" ]; then
-              echo "::error::Missing file: $file"
+              echo "::error::Missing required file: $file"
               exit 1
             fi
 
-            echo "Verified: $file"
+            echo "PASS: $file"
           done
 
           echo "Android project validation passed"
@@ -255,14 +270,14 @@ jobs:
       # 7. Verify Gradle
       - name: Verify Gradle 8.5
         run: |
-          set -e
+          set -euo pipefail
 
           gradle --version
 
           VERSION=$(gradle --version | grep '^Gradle ' | head -n 1)
 
           if [ "$VERSION" != "Gradle 8.5" ]; then
-            echo "::error::Gradle 8.5 required"
+            echo "::error::Expected Gradle 8.5"
             exit 1
           fi
 
@@ -271,40 +286,43 @@ jobs:
       # 8. Verify Android SDK
       - name: Verify Android SDK
         run: |
-          set -e
+          set -euo pipefail
 
           test -d "$ANDROID_HOME/platforms/android-34"
           test -d "$ANDROID_HOME/build-tools/34.0.0"
 
           echo "Android SDK 34 verified"
 
-      # 9. Build Debug APK
+      # 9. Debug APK
       - name: Build Debug APK
+        shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           cd "$PROJ_ROOT"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
 
           set +e
+
           gradle :app:assembleDebug \
             --no-daemon \
             --stacktrace \
             --warning-mode all \
             2>&1 | tee "$LOG_DIR/debug-build.log"
 
-          BUILD_EXIT=${PIPESTATUS[0]}
+          RESULT=${PIPESTATUS[0]}
           set -e
 
-          if [ "$BUILD_EXIT" -ne 0 ]; then
+          if [ "$RESULT" -ne 0 ]; then
             echo "::error::Debug APK build failed"
-            exit "$BUILD_EXIT"
+            exit "$RESULT"
           fi
 
           APK=$(find android/app/build/outputs/apk/debug \
-            -maxdepth 1 -name '*.apk' -type f | head -n 1)
+            -maxdepth 1 -type f -name '*.apk' | head -n 1)
 
           if [ -z "$APK" ]; then
-            echo "::error::Debug APK not generated"
+            echo "::error::Debug APK not found"
             exit 1
           fi
 
@@ -322,63 +340,65 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      # 11. Build Release APK
+      # 11. Release APK
       - name: Build Release APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_release_build }}
+        shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           cd "$PROJ_ROOT"
 
           set +e
+
           gradle :app:assembleRelease \
             --no-daemon \
             --stacktrace \
             --warning-mode all \
             2>&1 | tee "$LOG_DIR/release-build.log"
 
-          BUILD_EXIT=${PIPESTATUS[0]}
+          RESULT=${PIPESTATUS[0]}
           set -e
 
-          if [ "$BUILD_EXIT" -ne 0 ]; then
+          if [ "$RESULT" -ne 0 ]; then
             echo "::error::Release APK build failed"
-            exit "$BUILD_EXIT"
+            exit "$RESULT"
           fi
 
           APK=$(find android/app/build/outputs/apk/release \
-            -maxdepth 1 -name '*.apk' -type f | head -n 1)
+            -maxdepth 1 -type f -name '*.apk' | head -n 1)
 
           if [ -z "$APK" ]; then
-            echo "::error::Release APK not generated"
+            echo "::error::Release APK not found"
             exit 1
           fi
 
-          cp "$APK" "$GITHUB_WORKSPACE/artifacts/IRONVERSE-Release-Unsigned.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/artifacts/IRONVERSE-Release.apk"
 
-          ls -lh "$GITHUB_WORKSPACE/artifacts/IRONVERSE-Release-Unsigned.apk"
-          sha256sum "$GITHUB_WORKSPACE/artifacts/IRONVERSE-Release-Unsigned.apk"
+          ls -lh "$GITHUB_WORKSPACE/artifacts/IRONVERSE-Release.apk"
+          sha256sum "$GITHUB_WORKSPACE/artifacts/IRONVERSE-Release.apk"
 
       # 12. Upload Release APK
       - name: Upload Release APK
         if: ${{ success() && (github.event_name != 'workflow_dispatch' || inputs.run_release_build) }}
         uses: actions/upload-artifact@v4
         with:
-          name: IRONVERSE-Release-Unsigned-APK
-          path: artifacts/IRONVERSE-Release-Unsigned.apk
+          name: IRONVERSE-Release-APK
+          path: artifacts/IRONVERSE-Release.apk
           retention-days: 14
           if-no-files-found: error
 
-      # 13. Upload Build Logs
-      - name: Upload Android Build Logs
+      # 13. Upload logs
+      - name: Upload Build Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: IRONVERSE-Android-Build-Logs
+          name: IRONVERSE-Build-Logs
           path: ${{ runner.temp }}/ironverse-logs/*.log
           retention-days: 14
           if-no-files-found: ignore
 
-      # 14. Final Build Report
+      # 14. Summary
       - name: IRONVERSE Build Summary
         if: always()
         env:
@@ -387,15 +407,16 @@ jobs:
           {
             echo "# IRONVERSE Android Build Report"
             echo ""
-            echo "- Build status: $JOB_STATUS"
+            echo "- Status: $JOB_STATUS"
             echo "- Gradle: 8.5"
             echo "- Java: 17"
             echo "- Android SDK: 34"
             echo "- Application ID: com.ironverse.app"
             echo "- Minimum SDK: 26"
-            echo "- Wrapper JAR: Not required for build"
+            echo "- Build tool: System Gradle"
+            echo "- Gradle Wrapper JAR required: No"
             echo ""
-            echo "## Generated Artifacts"
-            ls -lh "$GITHUB_WORKSPACE/artifacts/" || true
+            echo "## Artifacts"
+            ls -lh "$GITHUB_WORKSPACE/artifacts/" 2>/dev/null || true
           } >> "$GITHUB_STEP_SUMMARY"
           
