@@ -1,351 +1,349 @@
-name: Android ZIP-Upload APK Build
+name: IRONVERSE Android APK Build
 
 on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'android/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'gradlew'
+      - '.github/workflows/android-build.yml'
+
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'android/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - '.github/workflows/android-build.yml'
+
   workflow_dispatch:
     inputs:
+      build_source:
+        description: 'Select project source'
+        required: true
+        default: 'repository'
+        type: choice
+        options:
+          - repository
+          - zip
+
       zip_file:
-        description: 'ZIP filename (root or incoming-zips/). Leave blank for latest.'
+        description: 'ZIP filename inside incoming-zips folder'
         required: false
         default: ''
+
+      run_release_build:
+        description: 'Build Release APK'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: ironverse-android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-android:
-    name: IRONVERSE Debug APK Build
+  build-android-apks:
+    name: IRONVERSE Android Build
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
+      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      # 2. Java 17
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle 8.5
+      # 3. Gradle 8.5
+      - name: Setup Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
 
-      - name: Locate Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-
-          if [[ -z "$SDK_ROOT" ]]; then
-            for CANDIDATE in \
-              "/usr/local/lib/android/sdk" \
-              "$HOME/Android/Sdk"
-            do
-              if [[ -d "$CANDIDATE" ]]; then
-                SDK_ROOT="$CANDIDATE"
-                break
-              fi
-            done
-          fi
-
-          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
-            echo "::error::Android SDK not found."
-            exit 1
-          fi
-
-          SDKMANAGER=""
-
-          if command -v sdkmanager >/dev/null 2>&1; then
-            SDKMANAGER="$(command -v sdkmanager)"
-          elif [[ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]]; then
-            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          else
-            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" \
-              -type f -name sdkmanager 2>/dev/null | head -n 1 || true)
-          fi
-
-          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
-            echo "::error::sdkmanager not found."
-            exit 1
-          fi
-
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+      # 4. Android SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
       - name: Install Android SDK Packages
-        shell: bash
         run: |
           set -euo pipefail
 
-          set +o pipefail
-          yes | "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" --licenses
-          set -o pipefail
+          sdkmanager "platform-tools"
+          sdkmanager "platforms;android-34"
+          sdkmanager "build-tools;34.0.0"
 
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
-            --install "platform-tools"
-
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
-            --install "platforms;android-34"
-
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
-            --install "build-tools;34.0.0"
-
-      - name: Verify Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          test -d "$ANDROID_HOME/platform-tools"
-          test -d "$ANDROID_HOME/platforms/android-34"
-          test -d "$ANDROID_HOME/build-tools/34.0.0"
-
-          echo "Android SDK verification PASSED."
-
-      - name: Validate and Safely Extract Project ZIP
-        shell: bash
+      # 5. Prepare project
+      - name: Prepare Build Workspace
         env:
-          RAW_ZIP_INPUT: ${{ inputs.zip_file }}
+          BUILD_SOURCE: ${{ github.event.inputs.build_source || 'repository' }}
+          RAW_ZIP_INPUT: ${{ github.event.inputs.zip_file }}
         run: |
           set -euo pipefail
 
-          ZIP_DIR="incoming-zips"
-          mkdir -p "$ZIP_DIR"
+          LOG_DIR="${RUNNER_TEMP}/ironverse-logs"
+          mkdir -p "$LOG_DIR"
+          echo "LOG_DIR=$LOG_DIR" >> "$GITHUB_ENV"
 
-          if [[ -n "$RAW_ZIP_INPUT" ]]; then
-            if [[ ! "$RAW_ZIP_INPUT" =~ ^[a-zA-Z0-9_.-]+\.zip$ ]]; then
-              echo "::error::Invalid ZIP filename."
-              exit 1
-            fi
+          if [ "$BUILD_SOURCE" = "zip" ] || [ -n "$RAW_ZIP_INPUT" ]; then
 
-            if [[ -f "$ZIP_DIR/$RAW_ZIP_INPUT" ]]; then
-              TARGET_ZIP="$ZIP_DIR/$RAW_ZIP_INPUT"
-            elif [[ -f "$RAW_ZIP_INPUT" ]]; then
-              TARGET_ZIP="$RAW_ZIP_INPUT"
+            mkdir -p incoming-zips
+
+            if [ -n "$RAW_ZIP_INPUT" ]; then
+              if [[ ! "$RAW_ZIP_INPUT" =~ ^[a-zA-Z0-9_.-]+\.zip$ ]]; then
+                echo "::error::Invalid ZIP filename"
+                exit 1
+              fi
+              TARGET_ZIP="incoming-zips/$RAW_ZIP_INPUT"
             else
-              echo "::error::ZIP not found."
-              exit 1
+              TARGET_ZIP=$(ls -t incoming-zips/*.zip 2>/dev/null | head -n 1 || true)
             fi
-          else
-            shopt -s nullglob
-            ZIP_FILES=("$ZIP_DIR"/*.zip ./*.zip)
-            shopt -u nullglob
 
-            if [[ ${#ZIP_FILES[@]} -eq 0 ]]; then
-              echo "::error::No ZIP files found."
+            if [ -z "$TARGET_ZIP" ] || [ ! -f "$TARGET_ZIP" ]; then
+              echo "::error::Project ZIP not found in incoming-zips/"
               exit 1
             fi
 
-            TARGET_ZIP=$(ls -t "${ZIP_FILES[@]}" | head -n 1)
-          fi
+            echo "Validating ZIP: $TARGET_ZIP"
 
-          EXTRACT_DIR="$(mktemp -d /tmp/ironverse-XXXXXX)"
+            python3 - "$TARGET_ZIP" <<'PY'
+          import zipfile, os, sys
 
-          export TARGET_ZIP EXTRACT_DIR
+          path = sys.argv[1]
 
-          python3 <<'PY'
-          import os, sys, stat, zipfile
-          from pathlib import Path, PurePosixPath
+          if os.path.getsize(path) > 50 * 1024 * 1024:
+              raise SystemExit("ZIP exceeds 50 MB")
 
-          archive = Path(os.environ["TARGET_ZIP"])
-          destination = Path(os.environ["EXTRACT_DIR"]).resolve()
+          with zipfile.ZipFile(path) as z:
+              if z.testzip():
+                  raise SystemExit("Corrupted ZIP")
 
-          def fail(message):
-              print(f"::error::{message}")
-              sys.exit(1)
+              if len(z.infolist()) > 5000:
+                  raise SystemExit("Too many ZIP entries")
 
-          if archive.stat().st_size > 50 * 1024 * 1024:
-              fail("ZIP exceeds 50 MB.")
+              total = sum(x.file_size for x in z.infolist())
+              if total > 250 * 1024 * 1024:
+                  raise SystemExit("ZIP expands beyond 250 MB")
 
-          try:
-              with zipfile.ZipFile(archive) as zf:
-                  entries = zf.infolist()
+              for item in z.infolist():
+                  name = item.filename
+                  if name.startswith(("/", "\\")) or ".." in name.split("/") or ":" in name:
+                      raise SystemExit("Unsafe ZIP path: " + name)
 
-                  if len(entries) > 5000:
-                      fail("Too many ZIP entries.")
+                  mode = item.external_attr >> 16
+                  if mode & 0o170000 == 0o120000:
+                      raise SystemExit("ZIP symlink not allowed")
 
-                  if zf.testzip() is not None:
-                      fail("ZIP integrity check failed.")
-
-                  total = 0
-                  seen = set()
-
-                  for info in entries:
-                      name = info.filename
-
-                      if not name or "\x00" in name:
-                          fail("Invalid ZIP entry.")
-
-                      if "\\" in name or ":" in name:
-                          fail(f"Unsafe ZIP path: {name}")
-
-                      path = PurePosixPath(name)
-
-                      if path.is_absolute() or ".." in path.parts:
-                          fail(f"Path traversal: {name}")
-
-                      normalized = str(path)
-                      if normalized in seen:
-                          fail(f"Duplicate ZIP entry: {name}")
-                      seen.add(normalized)
-
-                      mode = info.external_attr >> 16
-                      kind = stat.S_IFMT(mode)
-
-                      if stat.S_ISLNK(mode):
-                          fail(f"Symlink not allowed: {name}")
-
-                      if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
-                          fail(f"Special file not allowed: {name}")
-
-                      if info.flag_bits & 1:
-                          fail("Encrypted ZIP entry not allowed.")
-
-                      if info.file_size > 100 * 1024 * 1024:
-                          fail("Individual file too large.")
-
-                      total += info.file_size
-                      if total > 250 * 1024 * 1024:
-                          fail("ZIP expanded size exceeds 250 MB.")
-
-                  for info in entries:
-                      relative = PurePosixPath(info.filename)
-                      target = (destination / Path(*relative.parts)).resolve()
-
-                      if not target.is_relative_to(destination):
-                          fail("Extraction escaped destination.")
-
-                      if info.is_dir():
-                          target.mkdir(parents=True, exist_ok=True)
-                          continue
-
-                      target.parent.mkdir(parents=True, exist_ok=True)
-
-                      with zf.open(info) as source, target.open("xb") as output:
-                          written = 0
-                          while True:
-                              chunk = source.read(1024 * 1024)
-                              if not chunk:
-                                  break
-                              written += len(chunk)
-                              if written > info.file_size:
-                                  fail("Unexpected extracted size.")
-                              output.write(chunk)
-
-                          if written != info.file_size:
-                              fail("Extracted size mismatch.")
-
-              print("ZIP validation and extraction PASSED.")
-
-          except zipfile.BadZipFile:
-              fail("Invalid ZIP archive.")
-          except Exception as exc:
-              fail(f"ZIP processing failed: {exc}")
+          print("ZIP validation passed")
           PY
 
-          PROJ_ROOT="$EXTRACT_DIR"
+            EXTRACT_DIR="${RUNNER_TEMP}/ironverse-extracted"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
 
-          if [[ ! -f "$PROJ_ROOT/settings.gradle" ]]; then
-            SETTINGS_FILE=$(find "$EXTRACT_DIR" \
-              -maxdepth 3 -name settings.gradle -type f | head -n 1)
+            python3 - "$TARGET_ZIP" "$EXTRACT_DIR" <<'PY'
+          import zipfile, sys
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              z.extractall(sys.argv[2])
+          PY
 
-            if [[ -z "$SETTINGS_FILE" ]]; then
-              echo "::error::settings.gradle not found."
-              exit 1
+            PROJ_ROOT="$EXTRACT_DIR"
+
+            if [ ! -f "$PROJ_ROOT/settings.gradle" ]; then
+              FOUND=$(find "$EXTRACT_DIR" -maxdepth 3 \
+                -name settings.gradle -type f | head -n 1 || true)
+
+              if [ -z "$FOUND" ]; then
+                echo "::error::settings.gradle not found in ZIP"
+                exit 1
+              fi
+
+              PROJ_ROOT=$(dirname "$FOUND")
             fi
 
-            PROJ_ROOT=$(dirname "$SETTINGS_FILE")
+          else
+            PROJ_ROOT="$GITHUB_WORKSPACE"
           fi
 
-          REQUIRED_FILES=(
-            "settings.gradle"
-            "build.gradle"
-            "gradle.properties"
-            "android/app/build.gradle"
-            "android/app/src/main/java/com/ironverse/app/IronverseTtsBridge.kt"
-            "android/app/src/main/java/com/ironverse/app/MainActivity.kt"
-          )
-
-          for FILE in "${REQUIRED_FILES[@]}"; do
-            if [[ ! -f "$PROJ_ROOT/$FILE" ]]; then
-              echo "::error::Missing $FILE"
-              exit 1
-            fi
-          done
-
+          echo "Project root: $PROJ_ROOT"
           echo "PROJ_ROOT=$PROJ_ROOT" >> "$GITHUB_ENV"
-          echo "Detected project root: $PROJ_ROOT"
 
-      - name: Initialize Gradle Wrapper
-        shell: bash
+      # 6. Validate files
+      - name: Validate Android Project
         run: |
           set -euo pipefail
           cd "$PROJ_ROOT"
+
+          REQUIRED_FILES=(
+            settings.gradle
+            build.gradle
+            gradle.properties
+            gradle/wrapper/gradle-wrapper.properties
+            android/app/build.gradle
+            android/app/proguard-rules.pro
+            android/app/src/main/AndroidManifest.xml
+            android/app/src/main/java/com/ironverse/app/MainActivity.kt
+            android/app/src/main/res/xml/network_security_config.xml
+            android/app/src/main/java/com/ironverse/app/IronverseOriginPolicy.kt
+            android/app/src/main/java/com/ironverse/app/IronverseTtsBridge.kt
+            android/app/src/main/java/com/ironverse/app/IronverseWearableBridge.kt
+            android/app/src/main/java/com/ironverse/app/IronverseTelephonyBridge.kt
+            android/app/src/main/java/com/ironverse/app/IronverseSystemBridge.kt
+            android/app/src/main/java/com/ironverse/app/IronverseAuthBridge.kt
+            android/app/src/main/java/com/ironverse/app/IronverseHardwareBridge.kt
+            android/app/src/main/java/com/ironverse/app/IronverseNotificationListenerService.kt
+          )
+
+          for file in "${REQUIRED_FILES[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "::error::Missing required file: $file"
+              exit 1
+            fi
+            echo "Verified: $file"
+          done
+
+          echo "Android project validation passed"
+
+      # 7. Verify Gradle without Wrapper JAR
+      - name: Verify System Gradle 8.5
+        run: |
+          set -euo pipefail
 
           gradle --version
 
-          if [[ ! -f "./gradlew" ]]; then
-            gradle wrapper \
-              --gradle-version 8.5 \
-              --distribution-type bin
+          GRADLE_VERSION=$(gradle --version | grep '^Gradle ' | head -n 1)
+
+          if [ "$GRADLE_VERSION" != "Gradle 8.5" ]; then
+            echo "::error::Expected Gradle 8.5"
+            exit 1
           fi
 
-          chmod +x ./gradlew
+          echo "System Gradle verified"
 
+      # 8. Debug APK
       - name: Build Debug APK
-        shell: bash
         run: |
           set -euo pipefail
           cd "$PROJ_ROOT"
 
-          ./gradlew :app:assembleDebug \
+          mkdir -p "$LOG_DIR"
+
+          set +e
+          gradle :app:assembleDebug \
             --no-daemon \
-            --stacktrace
+            --stacktrace \
+            --warning-mode all \
+            2>&1 | tee "$LOG_DIR/debug-build.log"
 
-          APK_DIR="$PROJ_ROOT/android/app/build/outputs/apk/debug"
+          BUILD_EXIT=${PIPESTATUS[0]}
+          set -e
 
-          if [[ ! -d "$APK_DIR" ]]; then
-            echo "::error::APK output directory missing."
+          if [ "$BUILD_EXIT" -ne 0 ]; then
+            echo "::error::Debug APK build failed"
+            exit "$BUILD_EXIT"
+          fi
+
+          APK_DIR="android/app/build/outputs/apk/debug"
+          APK=$(find "$APK_DIR" -maxdepth 1 -name '*.apk' -type f | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "::error::Debug APK not found"
             exit 1
           fi
 
-          APK_FILE=$(find "$APK_DIR" -maxdepth 1 \
-            -type f -name "*.apk" | head -n 1)
+          echo "Debug APK successfully generated"
+          ls -lh "$APK"
+          sha256sum "$APK"
 
-          if [[ -z "$APK_FILE" || ! -s "$APK_FILE" ]]; then
-            echo "::error::Debug APK not generated."
-            exit 1
-          fi
-
-          echo "APK_PATH=$APK_FILE" >> "$GITHUB_ENV"
-          echo "APK_NAME=$(basename "$APK_FILE")" >> "$GITHUB_ENV"
-          echo "APK_SIZE=$(du -h "$APK_FILE" | cut -f1)" >> "$GITHUB_ENV"
-
-      - name: Upload IRONVERSE Debug APK
+      # 9. Upload Debug APK
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: IRONVERSE-Debug-APK
-          path: ${{ env.APK_PATH }}
+          path: ${{ env.PROJ_ROOT }}/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
           if-no-files-found: error
-          retention-days: 7
 
-      - name: Build Summary
-        if: success()
-        shell: bash
+      # 10. Release APK
+      - name: Build Release APK
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_release_build }}
         run: |
-          {
-            echo "## IRONVERSE Debug APK Build"
-            echo ""
-            echo "- ZIP validation: PASSED"
-            echo "- Android SDK: PASSED"
-            echo "- Kotlin compilation: PASSED"
-            echo "- Debug APK generation: PASSED"
-            echo "- Artifact upload: PASSED"
-            echo ""
-            echo "APK: $APK_NAME"
-            echo "Size: $APK_SIZE"
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          cd "$PROJ_ROOT"
+
+          set +e
+          gradle :app:assembleRelease \
+            --no-daemon \
+            --stacktrace \
+            --warning-mode all \
+            2>&1 | tee "$LOG_DIR/release-build.log"
+
+          BUILD_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$BUILD_EXIT" -ne 0 ]; then
+            echo "::error::Release APK build failed"
+            exit "$BUILD_EXIT"
+          fi
+
+          APK_DIR="android/app/build/outputs/apk/release"
+          APK=$(find "$APK_DIR" -maxdepth 1 -name '*.apk' -type f | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "::error::Release APK not found"
+            exit 1
+          fi
+
+          echo "Release APK successfully generated"
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      # 11. Upload Release APK
+      - name: Upload Release APK
+        if: ${{ success() && (github.event_name != 'workflow_dispatch' || inputs.run_release_build) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: IRONVERSE-Release-Unsigned-APK
+          path: ${{ env.PROJ_ROOT }}/android/app/build/outputs/apk/release/*.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      # 12. Upload logs
+      - name: Upload Android Build Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: IRONVERSE-Android-Build-Logs
+          path: ${{ env.LOG_DIR }}/*.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # 13. Final report
+      - name: Build Summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          echo "# IRONVERSE Android Build Report" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Gradle: 8.5 (System Gradle)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- JDK: 17" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android SDK: 34" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Package: com.ironverse.app" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Wrapper JAR dependency: Not required" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Build status: $JOB_STATUS" >> "$GITHUB_STEP_SUMMARY"
           
